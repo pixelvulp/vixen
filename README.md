@@ -205,6 +205,52 @@ tests/             test suite (tests/compiled/ exercises the compiler)
 docs/REFERENCE.md  language reference
 ```
 
+## Packages
+
+Since 0.5, Vixen ships with its own package manager: **`pkg.vix`**, written in
+Vixen like everything else. It is deliberately small — a package is a git repo
+of `.vix` files, and a project's dependencies are exactly the imports it
+already has. No manifest to keep in sync, no registry to sign up for.
+
+    vixen pkg.vix build main.vix -o main   # compile a project (with caching)
+    vixen pkg.vix cache                    # clear the build cache
+
+Dependencies are written as GitHub shorthand with an optional ref:
+
+    pixelvulp/fox-args@v1.2      # https://github.com/pixelvulp/fox-args at v1.2
+
+and imported like any other Vixen file:
+
+    import "fox_modules/foolib/lib.vix" as lib
+
+### What it does
+
+  * **Reads the import graph** — `scan_imports` walks your `.vix` sources and
+    builds the dependency graph from the `import` lines themselves. Comments
+    and strings are ignored. Circular imports are caught, and the error names
+    the full cycle.
+  * **Hashes content, not timestamps** — the build cache is keyed by a hash of
+    every file in the graph. Change a file and the cache key changes; change it
+    back and the old build is a cache hit again. Nothing to clean up by hand.
+  * **Builds and caches** — `pkg build` compiles the project through
+    `compile.vix`, and a second build of unchanged sources is a cache hit.
+  * **Parses JSON, self-hosted** — package metadata and lock-style data are
+    handled by `json_parse` / `json_dump`, all written in Vixen.
+
+### What it is not
+
+  * **Vixen only.** The package manager tracks `.vix` files and their imports.
+    It does not vendor data files, templates, or binaries, and it will not
+    install system packages or native libraries — that is not its job.
+  * **No central registry.** A package is a git repository. "Publishing" is
+    pushing a repo; "finding" is a link in a README.
+  * **No separate manifest.** The imports *are* the manifest. A package's
+    dependencies are what its source imports — nothing more, nothing less.
+
+The independence promise stands: the interpreter needs no package manager to
+run. `pkg.vix` is an optional tool, written in Vixen, for projects that want
+one.
+
 ## Status
 
 Vixen is a v0.5 language: small, solid, and complete for scripting work.
