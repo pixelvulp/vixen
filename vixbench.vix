@@ -1,7 +1,7 @@
 # vixbench.vix — time a command N times; min / median / max and a histogram.
 #
 #     vixen vixbench.vix -n 20 -- vixen main.vix
-#     vixen vixbench.vix -n 50 -- vixen --native pkg.vix list
+#     vixen vixbench.vix -n 50 -- vixen --native vulpix.vix list
 #
 # Each run is timed with time() around a fresh `run()`, so shell startup is
 # included — bench the whole pipeline, like a user runs it. Exit 1 if any

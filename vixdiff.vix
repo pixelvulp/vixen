@@ -1,13 +1,13 @@
 # vixdiff.vix — structural diff of two JSON files, by path.
 #
-#     vixen vixdiff.vix fox.lock fox.lock.new
+#     vixen vixdiff.vix vulpix.lock vulpix.lock.new
 #     vixen vixdiff.vix a.json b.json --quiet
 #
 # Prints added (+), removed (-) and changed (~) leaves as path expressions,
 # so a lockfile review reads like a changelog instead of line noise.
 # Exit 0 when equal, 1 when different.
 
-import "./pkg.vix" as pkg
+import "./vulpix.vix" as vulpix
 
 fn fail(msg) {
     eprint("vixdiff: " + msg)
@@ -46,7 +46,7 @@ fn fmt_path(parts) {
 
 fn show(v) {
     if v == nil { return "null" }
-    return pkg.json_dump(v)
+    return vulpix.json_dump(v)
 }
 
 # Flatten any JSON value into {path-string: leaf}. Arrays are compared by
@@ -130,8 +130,8 @@ fn main_vixdiff(argv) {
     }
     let a = nil
     let b = nil
-    a = pkg.json_parse(read(files[0]))
-    b = pkg.json_parse(read(files[1]))
+    a = vulpix.json_parse(read(files[0]))
+    b = vulpix.json_parse(read(files[1]))
     let changes = diff_trees(a, b, quiet)
     if changes > 0 { exit(1) }
 }
