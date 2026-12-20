@@ -14,7 +14,7 @@
 # stringified); unknown keys are left untouched; `{{` is an escaped literal
 # `{`; missing/odd braces pass through unchanged. Lists render comma-joined.
 
-import "./pkg.vix" as pkg
+import "./vulpix.vix" as vulpix
 
 fn hop_to_fast_engine(argv) {
     if has(globals(), "$int") { return }
@@ -109,7 +109,7 @@ fn main_vixtmpl(argv) {
     for f in argv {
         if not is_file(f) { eprint("vixtmpl: no such file: " + f); exit(1) }
     }
-    let vars = pkg.json_parse(read(argv[1]))
+    let vars = vulpix.json_parse(read(argv[1]))
     print(render(read(argv[0]), vars))
 }
 

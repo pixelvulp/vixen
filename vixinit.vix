@@ -6,7 +6,7 @@
 #     myfox/
 #       main.vix        hello-world entry point
 #       tests/all.vix   an assert-based test that runs with `vixen tests/all.vix`
-#       fox.json     package manifest for pkg.vix
+#       vulpix.json     package manifest for vulpix.vix
 #       vix.tasks       tasks for vixrun.vix
 #       .gitignore
 #       README.md
@@ -83,7 +83,7 @@ fn main_vixinit(argv) {
         ""
     ], "\n"), made)
 
-    write_one(name, "fox.json", join([
+    write_one(name, "vulpix.json", join([
         "{",
         "  \"name\": \"" + name + "\",",
         "  \"version\": \"0.1.0\",",
@@ -101,8 +101,8 @@ fn main_vixinit(argv) {
     ], "\n"), made)
 
     write_one(name, ".gitignore", join([
-        "fox_modules/",
-        "fox_cache/",
+        "vulpix_modules/",
+        "vulpix_cache/",
         "*.tar.gz",
         ""
     ], "\n"), made)

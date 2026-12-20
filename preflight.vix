@@ -13,7 +13,7 @@
 #
 # The scan is purely textual: comments and string contents are skipped, so
 # print("run(\"fake\")") is not mistaken for a command. Standalone by design
-# — no dependency on pkg.vix — so it can be copied into any project.
+# — no dependency on vulpix.vix — so it can be copied into any project.
 
 let IDENT_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
 
@@ -154,7 +154,7 @@ fn scan_cmds(src) {
 fn resolve_import(imp, from_dir) {
     if is_file(imp) { return imp }
     if from_dir != "" and is_file(from_dir + "/" + imp) { return from_dir + "/" + imp }
-    if starts(imp, "fox_modules/") and is_file(imp) { return imp }
+    if starts(imp, "vulpix_modules/") and is_file(imp) { return imp }
     return ""
 }
 

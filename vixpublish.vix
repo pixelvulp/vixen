@@ -8,7 +8,7 @@
 # tarball. Nothing is executed and nothing is uploaded — a tar you can git
 # and curl, matching Vixen's trust model.
 
-import "./pkg.vix" as pkg
+import "./vulpix.vix" as vulpix
 
 fn fail(msg) {
     eprint("vixpublish: " + msg)
@@ -31,12 +31,12 @@ fn hop_to_fast_engine(argv) {
 }
 
 fn pkg_name(entry) {
-    let manifest = pkg.dirname(entry) + "/fox.json"
+    let manifest = vulpix.dirname(entry) + "/vulpix.json"
     if is_file(manifest) {
-        let m = pkg.json_parse(read(manifest))
+        let m = vulpix.json_parse(read(manifest))
         if has(m, "name") and type(m.name) == "str" { return m.name }
     }
-    return pkg.stem_of(entry)
+    return vulpix.stem_of(entry)
 }
 
 fn usage() {
@@ -67,7 +67,7 @@ fn main_vixpublish(argv) {
     if out == "" { out = pkg_name(entry) + "-vixpublish.tar.gz" }
     if not is_file(entry) { fail("no such file: " + entry) }
 
-    let graph = pkg.graph_of(entry)
+    let graph = vulpix.graph_of(entry)
     let files = graph.order
     print("vixpublish: " + str(len(files)) + " file(s) in the import closure of " + entry)
     let total = 0
