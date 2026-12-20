@@ -7,7 +7,7 @@
 # scalars stay inline, arrays of objects become [[array-of-table]] blocks,
 # and JSON null (which TOML has no room for) is dropped with a note.
 
-import "./pkg.vix" as pkg
+import "./vulpix.vix" as vulpix
 
 fn fail(msg) {
     eprint("vixtoml: " + msg)
@@ -42,7 +42,7 @@ fn key_of(k) {
 
 fn show_scalar(v) {
     let t = type(v)
-    if t == "str" { return pkg.json_dump(v) }
+    if t == "str" { return vulpix.json_dump(v) }
     if t == "bool" {
         if v { return "true" }
         return "false"
@@ -131,7 +131,7 @@ fn main_vixtoml(argv) {
 }
 
 fn vixtoml_text(json_text) {
-    return to_toml(pkg.json_parse(json_text))
+    return to_toml(vulpix.json_parse(json_text))
 }
 
 if program.ends("vixtoml.vix") {

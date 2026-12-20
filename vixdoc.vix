@@ -1,11 +1,11 @@
 # vixdoc.vix — a Markdown API reference from Vixen source.
 #
 #     vixen vixdoc.vix tools.vix              one file
-#     vixen vixdoc.vix fox_modules/        a whole tree
+#     vixen vixdoc.vix vulpix_modules/        a whole tree
 #
 # Every top-level `fn name(args) { ... }` gets a section; the `#` comment
 # block directly above it (blank lines break the block) becomes its docs.
-# Output goes to stdout, so it pipes: `vixen vixdoc.vix pkg.vix > api.md`.
+# Output goes to stdout, so it pipes: `vixen vixdoc.vix vulpix.vix > api.md`.
 
 fn fail(msg) {
     eprint("vixdoc: " + msg)

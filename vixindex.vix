@@ -1,14 +1,14 @@
 # vixindex.vix — a package index generator: the registry without a registry.
 #
-#     vixen vixindex.vix                       # index ./fox_modules/
+#     vixen vixindex.vix                       # index ./vulpix_modules/
 #     vixen vixindex.vix ~/vixpkgs -o index.json
 #
-# Walks a directory of packages (each with a fox.json), reads every
+# Walks a directory of packages (each with a vulpix.json), reads every
 # manifest, and emits one index.json listing name, version, entry, deps and
 # the ready-to-paste import line for each. Git the result and curl it — no
 # server involved, matching Vixen's trust model.
 
-import "./pkg.vix" as pkg
+import "./vulpix.vix" as vulpix
 
 fn fail(msg) {
     eprint("vixindex: " + msg)
@@ -28,16 +28,16 @@ fn hop_to_fast_engine(argv) {
 }
 
 fn import_line(name, entry) {
-    return "import \"fox_modules/" + name + "/" + entry + "\" as " + name
+    return "import \"vulpix_modules/" + name + "/" + entry + "\" as " + name
 }
 
 # One package dir -> its index record, or nil when it isn't a package.
 fn read_pkg(dir) {
-    let manifest = dir + "/fox.json"
+    let manifest = dir + "/vulpix.json"
     if not is_file(manifest) { return nil }
-    let m = pkg.json_parse(read(manifest))
+    let m = vulpix.json_parse(read(manifest))
     if not has(m, "name") or not has(m, "entry") {
-        eprint("vixindex: skipping " + dir + " — fox.json needs name and entry")
+        eprint("vixindex: skipping " + dir + " — vulpix.json needs name and entry")
         return nil
     }
     if not is_file(dir + "/" + m.entry) {
@@ -72,12 +72,12 @@ fn build_index(root) {
 
 fn usage() {
     print("usage: vixen vixindex.vix [dir] [-o out.json]")
-    print("  indexes a directory of packages (default: fox_modules) into index.json.")
+    print("  indexes a directory of packages (default: vulpix_modules) into index.json.")
 }
 
 fn main_vixindex(argv) {
     hop_to_fast_engine(argv)
-    let root = "fox_modules"
+    let root = "vulpix_modules"
     let out = ""
     let i = 0
     while i < len(argv) {
@@ -97,10 +97,10 @@ fn main_vixindex(argv) {
     if not is_dir(root) { fail("no such directory: " + root) }
 
     let pkgs = build_index(root)
-    if len(pkgs) == 0 { fail("no packages (dirs with a fox.json) under " + root) }
+    if len(pkgs) == 0 { fail("no packages (dirs with a vulpix.json) under " + root) }
 
     let doc = {count: len(pkgs), packages: pkgs}
-    let text = pkg.json_dump_pretty(doc, "")
+    let text = vulpix.json_dump_pretty(doc, "")
     if out == "" {
         print(text)
     } else {
