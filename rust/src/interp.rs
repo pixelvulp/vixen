@@ -785,8 +785,11 @@ pub fn eval_pipe(vm: &mut Vm, a: Value, right: &Rc<Node>, env: &Rc<Env>) -> Valu
                     let bb = b.borrow();
                     bb.fn_ptr
                         .map(|f| {
-                            f as usize == crate::builtins::b_run as usize
-                                || f as usize == crate::builtins::b_exec as usize
+                            std::ptr::fn_addr_eq(f, crate::builtins::b_run as crate::value::BuiltinFn)
+                                || std::ptr::fn_addr_eq(
+                                    f,
+                                    crate::builtins::b_exec as crate::value::BuiltinFn,
+                                )
                         })
                         .unwrap_or(false)
                 };

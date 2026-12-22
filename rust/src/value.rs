@@ -12,14 +12,6 @@ pub struct VixErr {
     pub hint: String,
 }
 
-pub fn vix_err(line: i32, msg: String) -> ! {
-    std::panic::panic_any(VixErr {
-        line,
-        msg,
-        hint: String::new(),
-    });
-}
-
 pub fn vix_err_hint(line: i32, msg: String, hint: String) -> ! {
     std::panic::panic_any(VixErr { line, msg, hint });
 }
@@ -82,9 +74,6 @@ pub struct Bound {
 }
 
 impl Value {
-    pub fn nil() -> Value {
-        Value::Nil
-    }
     pub fn bool(b: bool) -> Value {
         Value::Bool(b)
     }
@@ -147,14 +136,6 @@ impl Value {
             Value::Nil => false,
             Value::Bool(b) => *b,
             _ => true,
-        }
-    }
-
-    /// String content as a Rust String (lossy) for messages.
-    pub fn str_lossy(&self) -> String {
-        match self {
-            Value::Str(s) => String::from_utf8_lossy(s).into_owned(),
-            _ => String::new(),
         }
     }
 }
