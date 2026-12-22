@@ -24,10 +24,14 @@ pub struct Vm {
     pub ret: Value,
     pub imports: Rc<RefCell<Map>>,
     pub istack: Vec<String>,
+    /// Interned single-byte strings, so string indexing and one-char
+    /// slicing don't allocate. Indexed by byte value.
+    pub chars: Vec<Rc<Vec<u8>>>,
 }
 
 impl Vm {
     pub fn new() -> Vm {
+        let chars = (0..=255u8).map(|b| Rc::new(vec![b])).collect();
         Vm {
             globals: env_new(None),
             file: String::new(),
@@ -36,7 +40,12 @@ impl Vm {
             ret: Value::Nil,
             imports: Rc::new(RefCell::new(Map { entries: Vec::new() })),
             istack: Vec::new(),
+            chars,
         }
+    }
+
+    pub fn char_str(&self, b: u8) -> Value {
+        Value::Str(self.chars[b as usize].clone())
     }
 
     pub fn err(&self, line: i32, msg: String) -> ! {
@@ -265,11 +274,11 @@ pub fn eval_node(vm: &mut Vm, n: &Rc<Node>, env: &Rc<Env>) -> Value {
         NodeKind::Nop => Value::Nil,
         NodeKind::Lit => n.lit.clone(),
         NodeKind::Ident => {
-            let name = n.name.clone().unwrap_or_default();
-            match env_find(env, &name) {
+            let name = n.name.as_deref().unwrap_or("");
+            match env_find(env, name) {
                 Some(v) => v,
                 None => {
-                    let hint = hint_name(vm, &name, env);
+                    let hint = hint_name(vm, name, env);
                     vm.err_hint(
                         n.line,
                         format!(
@@ -388,8 +397,8 @@ pub fn eval_node(vm: &mut Vm, n: &Rc<Node>, env: &Rc<Env>) -> Value {
                             ),
                         ),
                     };
-                    let items = l.borrow().items.clone();
-                    let count = items.len() as i64;
+                    let items = l.borrow();
+                    let count = items.items.len() as i64;
                     let mut ii = i;
                     if ii < 0 {
                         ii += count;
@@ -406,7 +415,7 @@ pub fn eval_node(vm: &mut Vm, n: &Rc<Node>, env: &Rc<Env>) -> Value {
                             hint,
                         );
                     }
-                    items[ii as usize].clone()
+                    items.items[ii as usize].clone()
                 }
                 Value::Str(s) => {
                     let i = match idx {
@@ -436,7 +445,7 @@ pub fn eval_node(vm: &mut Vm, n: &Rc<Node>, env: &Rc<Env>) -> Value {
                             hint,
                         );
                     }
-                    Value::Str(Rc::new(vec![s[ii as usize]]))
+                    vm.char_str(s[ii as usize])
                 }
                 Value::Map(m) => match map_find(m, &idx, 0) {
                     Some(v) => v,
@@ -454,15 +463,14 @@ pub fn eval_node(vm: &mut Vm, n: &Rc<Node>, env: &Rc<Env>) -> Value {
         }
         NodeKind::Dot => {
             let obj = eval_node(vm, &n.kids[0], env);
-            let name = n.name.clone().unwrap_or_default();
+            let name = n.name.as_deref().unwrap_or("");
             if let Value::Map(m) = &obj {
-                let key = Value::str(name.as_bytes());
-                if let Some(v) = map_find(m, &key, 0) {
+                if let Some(v) = crate::value::map_find_str(m, name) {
                     return v;
                 }
             }
             if matches!(obj, Value::Str(_) | Value::List(_) | Value::Map(_)) {
-                if let Some(b) = env_find(&vm.globals, &name) {
+                if let Some(b) = env_find(&vm.globals, name) {
                     if matches!(b, Value::Bound(_) | Value::Fn(_)) {
                         let nb = match b {
                             Value::Bound(bb) => {
@@ -479,7 +487,7 @@ pub fn eval_node(vm: &mut Vm, n: &Rc<Node>, env: &Rc<Env>) -> Value {
                                 fn_ptr: None,
                                 closure: b.clone(),
                                 self_val: obj.clone(),
-                                name: name.clone(),
+                                name: name.to_string(),
                                 method: true,
                             },
                             _ => unreachable!(),
@@ -488,10 +496,10 @@ pub fn eval_node(vm: &mut Vm, n: &Rc<Node>, env: &Rc<Env>) -> Value {
                     }
                 }
                 if let Value::Map(m) = &obj {
-                    let hint = hint_map_key(m, &name);
+                    let hint = hint_map_key(m, name);
                     vm.err_hint(n.line, format!("map has no field '{}'", name), hint);
                 }
-                let hint = hint_name(vm, &name, &vm.globals);
+                let hint = hint_name(vm, name, &vm.globals);
                 vm.err_hint(
                     n.line,
                     format!("value of type {} has no method '{}'", vtype_name(&obj), name),
@@ -522,9 +530,9 @@ pub fn eval_node(vm: &mut Vm, n: &Rc<Node>, env: &Rc<Env>) -> Value {
             let mut rhs = eval_node(vm, &n.kids[1], env);
             match target.kind {
                 NodeKind::Ident => {
-                    let name = target.name.clone().unwrap_or_default();
+                    let name = target.name.as_deref().unwrap_or("");
                     if n.op != TokType::Assign {
-                        match env_find(env, &name) {
+                        match env_find(env, name) {
                             Some(old) => {
                                 rhs = assign_combine(vm, n.op, old, rhs, n.line);
                             }
@@ -534,7 +542,7 @@ pub fn eval_node(vm: &mut Vm, n: &Rc<Node>, env: &Rc<Env>) -> Value {
                         }
                     }
                     // env assignment: find the env layer that holds it
-                    if !env_assign(env, &name, rhs.clone()) {
+                    if !env_assign(env, name, rhs.clone()) {
                         vm.err_hint(
                             n.line,
                             format!(
@@ -606,7 +614,7 @@ pub fn eval_node(vm: &mut Vm, n: &Rc<Node>, env: &Rc<Env>) -> Value {
                 }
                 NodeKind::Dot => {
                     let obj = eval_node(vm, &target.kids[0], env);
-                    let name = target.name.clone().unwrap_or_default();
+                    let name = target.name.as_deref().unwrap_or("");
                     if !matches!(obj, Value::Map(_)) {
                         vm.err(
                             n.line,
@@ -618,12 +626,11 @@ pub fn eval_node(vm: &mut Vm, n: &Rc<Node>, env: &Rc<Env>) -> Value {
                         );
                     }
                     if let Value::Map(m) = &obj {
-                        let key = Value::str(name.as_bytes());
                         if n.op != TokType::Assign {
-                            let old = map_find(m, &key, 0).unwrap_or(Value::Nil);
+                            let old = crate::value::map_find_str(m, name).unwrap_or(Value::Nil);
                             rhs = assign_combine(vm, n.op, old, rhs, n.line);
                         }
-                        map_put(m, key, rhs.clone());
+                        crate::value::map_put_str(m, name, rhs.clone());
                         rhs
                     } else {
                         unreachable!()
@@ -778,8 +785,8 @@ pub fn eval_pipe(vm: &mut Vm, a: Value, right: &Rc<Node>, env: &Rc<Env>) -> Valu
         }
     }
     if right.kind == NodeKind::Call && right.kids[0].kind == NodeKind::Ident {
-        let nm = right.kids[0].name.clone().unwrap_or_default();
-        if let Some(cand) = env_find(env, &nm) {
+        let nm = right.kids[0].name.as_deref().unwrap_or("");
+        if let Some(cand) = env_find(env, nm) {
             if let Value::Bound(b) = &cand {
                 let is_run_exec = {
                     let bb = b.borrow();
@@ -814,7 +821,7 @@ pub fn eval_pipe(vm: &mut Vm, a: Value, right: &Rc<Node>, env: &Rc<Env>) -> Valu
             vm.line = right.line;
             return call_value(vm, cand, args);
         }
-        let hint = hint_name(vm, &nm, env);
+        let hint = hint_name(vm, nm, env);
         vm.err_hint(right.line, format!("undefined variable '{}'", nm), hint);
     }
     let f = eval_node(vm, right, env);
@@ -990,8 +997,8 @@ pub fn exec_node(vm: &mut Vm, n: &Rc<Node>, env: &Rc<Env>) -> ES {
             } else {
                 Value::Nil
             };
-            let name = n.name.clone().unwrap_or_default();
-            env_define(env, &name, v);
+            let name = n.name.as_deref().unwrap_or("");
+            env_define(env, name, v);
             ES::Ok
         }
         NodeKind::FnDecl => {
@@ -1072,10 +1079,11 @@ pub fn exec_node(vm: &mut Vm, n: &Rc<Node>, env: &Rc<Env>) -> ES {
             let coll = eval_node(vm, &iter, env);
             match coll {
                 Value::List(l) => {
-                    let items = l.borrow().items.clone();
-                    for (i, item) in items.iter().enumerate() {
+                    let count = l.borrow().items.len();
+                    for i in 0..count {
+                        let item = l.borrow().items[i].clone();
                         let fe = env_new(Some(env.clone()));
-                        env_define(&fe, &name, item.clone());
+                        env_define(&fe, &name, item);
                         if let Some(n2) = &name2 {
                             env_define(&fe, n2, Value::int(i as i64));
                         }
@@ -1092,7 +1100,7 @@ pub fn exec_node(vm: &mut Vm, n: &Rc<Node>, env: &Rc<Env>) -> ES {
                 Value::Str(s) => {
                     for (i, &c) in s.iter().enumerate() {
                         let fe = env_new(Some(env.clone()));
-                        env_define(&fe, &name, Value::Str(Rc::new(vec![c])));
+                        env_define(&fe, &name, vm.char_str(c));
                         if let Some(n2) = &name2 {
                             env_define(&fe, n2, Value::int(i as i64));
                         }
@@ -1107,12 +1115,16 @@ pub fn exec_node(vm: &mut Vm, n: &Rc<Node>, env: &Rc<Env>) -> ES {
                     ES::Ok
                 }
                 Value::Map(m) => {
-                    let entries = m.borrow().entries.clone();
-                    for e in entries.iter() {
+                    let count = m.borrow().entries.len();
+                    for i in 0..count {
+                        let (k, v) = {
+                            let entries = m.borrow();
+                            (entries.entries[i].k.clone(), entries.entries[i].v.clone())
+                        };
                         let fe = env_new(Some(env.clone()));
-                        env_define(&fe, &name, e.k.clone());
+                        env_define(&fe, &name, k);
                         if let Some(n2) = &name2 {
-                            env_define(&fe, n2, e.v.clone());
+                            env_define(&fe, n2, v);
                         }
                         let st = exec_node(vm, &body, &fe);
                         if st == ES::Return {
