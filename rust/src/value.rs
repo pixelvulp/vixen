@@ -2,6 +2,22 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 pub const VIX_VERSION: &str = "0.5.0";
+
+/// Write to stdout, ignoring errors (EPIPE etc.) like the C fwrite path.
+pub fn out_str(s: &str) {
+    use std::io::Write;
+    let mut o = std::io::stdout().lock();
+    let _ = o.write_all(s.as_bytes());
+    let _ = o.flush();
+}
+
+/// Write to stderr, ignoring errors, like the C fwrite path.
+pub fn err_str(s: &str) {
+    use std::io::Write;
+    let mut o = std::io::stderr().lock();
+    let _ = o.write_all(s.as_bytes());
+    let _ = o.flush();
+}
 pub const MAX_DEPTH: usize = 5000;
 
 /// Error payload carried through panics, mirroring the C setjmp/longjmp

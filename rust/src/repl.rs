@@ -76,17 +76,16 @@ fn repl_shell_run(vm: &mut Vm, cmd: &str, word: &str) {
         if let Some(out) = map_find(m, &Value::str(b"out"), 0) {
             if let Value::Str(s) = &out {
                 if !s.is_empty() {
-                    print!("{}", String::from_utf8_lossy(s));
+                    crate::value::out_str(&String::from_utf8_lossy(s));
                 }
             }
         }
-        let _ = std::io::stdout().flush();
         let mut eb = String::new();
         if let Some(err) = map_find(m, &Value::str(b"err"), 0) {
             if let Value::Str(s) = &err {
                 if !s.is_empty() {
                     eb = String::from_utf8_lossy(s).into_owned();
-                    eprint!("{}", eb);
+                    crate::value::err_str(&eb);
                 }
             }
         }
@@ -96,12 +95,12 @@ fn repl_shell_run(vm: &mut Vm, cmd: &str, word: &str) {
         };
         if c != 0 {
             if c == 127 && eb.contains("not found") {
-                eprintln!(
-                    "~^._.^~  the fox sniffed every hole — '{}' is not in $PATH",
+                crate::value::err_str(&format!(
+                    "~^._.^~  the fox sniffed every hole — '{}' is not in $PATH\n",
                     word
-                );
+                ));
             } else {
-                eprintln!("[exit {}]", c);
+                crate::value::err_str(&format!("[exit {}]\n", c));
             }
         }
     }
