@@ -157,10 +157,11 @@ path behind `--native`) is implemented in Rust (`rust/`) with a C reference
 
 ## Independence roadmap
 
-Vixen's goal is to need no other language — not even C, forever. The path:
+Vixen's goal is a self-contained binary — no other language needed at
+runtime, whether built from Rust (`rust/`) or C (`vixen.c`). The path:
 
-1. **Interpreter in Vixen** [x] — `vixen.vix` defines the whole language; C is
-   only the boot ROM that runs it.
+1. **Interpreter in Vixen** [x] — `vixen.vix` defines the whole language; the
+   microkernel (Rust, with a C reference) is only the boot ROM that runs it.
 2. **Executables from pure Vixen** [x] — `forge.vix` writes ELF64 headers and
    x86-64 machine code byte by byte and produces a standalone Linux binary.
    No assembler, no linker, no compiler toolchain:
@@ -170,7 +171,8 @@ Vixen's goal is to need no other language — not even C, forever. The path:
    ./hello
    ```
 
-3. **Microkernel runtime** [x] — `vixen.c` is now a microkernel: the VM plus
+3. **Microkernel runtime** [x] — the microkernel is now implemented in Rust
+   (`rust/`, the primary build) with a C reference (`vixen.c`): the VM plus
    `$`-primitives at the syscall boundary (files, processes, time, bytes).
    The whole standard library is **`stdlib.vix`** — the string functions, the
    sorting, the searching, all written in Vixen — and it runs as a prelude on
