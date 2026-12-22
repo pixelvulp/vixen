@@ -1,10 +1,16 @@
 #!/bin/sh
 # Build Vixen and run the test suite plus smoke checks.
+# Default: the Rust implementation (rust/). Set VIXEN_C=1 for the C reference.
 set -eu
 cd "$(dirname "$0")/.."
 
-sh tools/mkrom.sh vixen.vix stdlib.vix vixen_vix.h
-cc -O2 -Wall -Wextra -std=c11 -DVIXEN_VIX_EMBEDDED -o vixen vixen.c -lm
+if [ "${VIXEN_C:-0}" = "1" ]; then
+    sh tools/mkrom.sh vixen.vix stdlib.vix vixen_vix.h
+    cc -O2 -Wall -Wextra -std=c11 -DVIXEN_VIX_EMBEDDED -o vixen vixen.c -lm
+else
+    cargo build --release --manifest-path rust/Cargo.toml
+    ln -sf "$PWD/rust/target/release/vixen" ./vixen
+fi
 echo "== unit tests =="
 ./vixen tests/all.vix
 

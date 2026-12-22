@@ -10,7 +10,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build and test (native + self-hosted)
+      - name: Build and test (Rust)
         run: make test
-      - name: Self-hosted checks
+      - name: Self-hosted checks (Rust)
         run: make selfhost
+      - name: Build and test (C reference)
+        run: make test-c
+      - name: Self-hosted checks (C reference)
+        run: make selfhost-c

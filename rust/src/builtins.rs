@@ -134,8 +134,7 @@ pub fn b_print(vm: &mut Vm, args: &[Value]) -> Value {
         value_repr(a, false, 0, &mut sb);
     }
     sb.push('\n');
-    print!("{}", sb);
-    let _ = std::io::stdout().flush();
+    crate::value::out_str(&sb);
     Value::Nil
 }
 
@@ -145,8 +144,7 @@ pub fn b_write(vm: &mut Vm, args: &[Value]) -> Value {
     for a in args.iter() {
         value_repr(a, false, 0, &mut sb);
     }
-    print!("{}", sb);
-    let _ = std::io::stdout().flush();
+    crate::value::out_str(&sb);
     Value::Nil
 }
 
@@ -160,7 +158,7 @@ pub fn b_eprint(vm: &mut Vm, args: &[Value]) -> Value {
         value_repr(a, false, 0, &mut sb);
     }
     sb.push('\n');
-    eprint!("{}", sb);
+    crate::value::err_str(&sb);
     Value::Nil
 }
 
@@ -170,7 +168,7 @@ pub fn b_ewrite(vm: &mut Vm, args: &[Value]) -> Value {
     for a in args.iter() {
         value_repr(a, false, 0, &mut sb);
     }
-    eprint!("{}", sb);
+    crate::value::err_str(&sb);
     Value::Nil
 }
 
@@ -760,23 +758,50 @@ pub fn b_copy(vm: &mut Vm, args: &[Value]) -> Value {
     }
 }
 
+/// Exit code from a process status, matching C: WEXITSTATUS or 128+signal.
+fn exit_code(s: &std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    if let Some(c) = s.code() {
+        c
+    } else if let Some(sig) = s.signal() {
+        128 + sig
+    } else {
+        -1
+    }
+}
+
+/// Write data to a temp file and open it for reading; the directory entry is
+/// removed immediately (Linux), mirroring C's tmpfile() for run()/exec() stdin.
+fn stdin_temp_file(vm: &mut Vm, data: &[u8], who: &str) -> std::fs::File {
+    let mut path = std::env::temp_dir();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    path.push(format!("vixen-{who}-stdin-{}-{nanos}", std::process::id()));
+    if let Err(e) = std::fs::write(&path, data) {
+        vm.err(vm.line, format!("{who}: cannot create temp file: {e}"));
+    }
+    let f = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) => vm.err(vm.line, format!("{who}: cannot create temp file: {e}")),
+    };
+    let _ = std::fs::remove_file(&path);
+    f
+}
+
 pub fn b_run(vm: &mut Vm, args: &[Value]) -> Value {
     need_args(vm, args.len(), 1, 2, "run");
     let cmd = arg_str(vm, args, "run", 0);
     let cmd_str = String::from_utf8_lossy(cmd).into_owned();
 
-    let stdin_data: Option<Vec<u8>> = if args.len() == 2 {
-        Some(arg_str(vm, args, "run", 1).as_slice().to_vec())
-    } else {
-        None
-    };
-
     let mut command = std::process::Command::new("/bin/sh");
     command.arg("-c").arg(&cmd_str);
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
-    if stdin_data.is_some() {
-        command.stdin(std::process::Stdio::piped());
+    if args.len() == 2 {
+        let data = arg_str(vm, args, "run", 1).as_slice().to_vec();
+        command.stdin(std::process::Stdio::from(stdin_temp_file(vm, &data, "run")));
     }
 
     let mut child = match command.spawn() {
@@ -784,45 +809,69 @@ pub fn b_run(vm: &mut Vm, args: &[Value]) -> Value {
         Err(e) => vm.err(vm.line, format!("run: fork failed: {}", e)),
     };
 
-    // Write stdin from a thread to avoid deadlock on large inputs.
-    let stdin_handle = child.stdin.take();
-    let stdin_thread = stdin_data.map(|data| {
-        std::thread::spawn(move || {
-            if let Some(mut sin) = stdin_handle {
-                let _ = sin.write_all(&data);
-            }
-        })
-    });
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+    let out_done = Arc::new(AtomicBool::new(false));
+    let err_done = Arc::new(AtomicBool::new(false));
 
     let mut stdout_handle = child.stdout.take();
-    let mut stderr_handle = child.stderr.take();
+    let out_done2 = out_done.clone();
     let out_thread = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut so) = stdout_handle {
             let _ = so.read_to_end(&mut buf);
         }
+        out_done2.store(true, Ordering::Relaxed);
         buf
     });
+    let mut stderr_handle = child.stderr.take();
+    let err_done2 = err_done.clone();
     let err_thread = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut se) = stderr_handle {
             let _ = se.read_to_end(&mut buf);
         }
+        err_done2.store(true, Ordering::Relaxed);
         buf
     });
 
-    let status = child.wait();
-    if let Some(t) = stdin_thread {
-        let _ = t.join();
+    // Waiter thread owns the child so the main loop can poll its exit while
+    // the reader threads drain the pipes.
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait());
+    });
+
+    let mut status = None;
+    let mut hinted = false;
+    loop {
+        if status.is_none() {
+            if let Ok(s) = rx.try_recv() {
+                status = Some(s);
+            }
+        }
+        let readers_done =
+            out_done.load(Ordering::Relaxed) && err_done.load(Ordering::Relaxed);
+        if status.is_some() && readers_done {
+            break;
+        }
+        if status.is_some() && !readers_done && !hinted {
+            hinted = true;
+            crate::value::err_str(
+                "~^._.^~  the command exited, but a process it backgrounded still holds its output pipe\n\
+                 ~^._.^~  run() waits until every writer exits — send background jobs elsewhere:\n\
+                 ~^._.^~  cmd > /dev/null &   or, for fifos, open them read-write first: exec 3<>fifo\n",
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
+
     let out = out_thread.join().unwrap_or_default();
     let err = err_thread.join().unwrap_or_default();
-
     let code = match status {
-        Ok(s) => s.code().unwrap_or(128 + 9),
-        Err(_) => -1,
+        Some(Ok(s)) => exit_code(&s),
+        _ => -1,
     };
-    let code = if code < 0 { 128 + 9 } else { code };
 
     let m = Value::map();
     if let Value::Map(mr) = &m {
@@ -839,43 +888,20 @@ pub fn b_exec(vm: &mut Vm, args: &[Value]) -> Value {
     let cmd = arg_str(vm, args, "exec", 0);
     let cmd_str = String::from_utf8_lossy(cmd).into_owned();
 
-    let stdin_data: Option<Vec<u8>> = if args.len() == 2 {
-        Some(arg_str(vm, args, "exec", 1).as_slice().to_vec())
-    } else {
-        None
-    };
-
-    let _ = std::io::stdout().flush();
-
     let mut command = std::process::Command::new("/bin/sh");
     command.arg("-c").arg(&cmd_str);
-    // Inherit stdout/stderr so output streams directly.
-    if stdin_data.is_some() {
-        command.stdin(std::process::Stdio::piped());
+    // Inherit stdout/stderr so output streams directly, like C.
+    if args.len() == 2 {
+        let data = arg_str(vm, args, "exec", 1).as_slice().to_vec();
+        command.stdin(std::process::Stdio::from(stdin_temp_file(vm, &data, "exec")));
     }
 
-    let mut child = match command.spawn() {
-        Ok(c) => c,
+    crate::value::out_str("");
+    let status = match command.spawn().and_then(|mut c| c.wait()) {
+        Ok(s) => s,
         Err(e) => vm.err(vm.line, format!("exec: fork failed: {}", e)),
     };
-
-    let stdin_handle = child.stdin.take();
-    let stdin_thread = stdin_data.map(|data| {
-        std::thread::spawn(move || {
-            if let Some(mut sin) = stdin_handle {
-                let _ = sin.write_all(&data);
-            }
-        })
-    });
-
-    let status = child.wait();
-    if let Some(t) = stdin_thread {
-        let _ = t.join();
-    }
-    match status {
-        Ok(s) => Value::int(s.code().unwrap_or(-1) as i64),
-        Err(_) => Value::int(-1),
-    }
+    Value::int(exit_code(&status) as i64)
 }
 
 pub fn b_cd(vm: &mut Vm, args: &[Value]) -> Value {
@@ -986,8 +1012,7 @@ pub fn b_input(vm: &mut Vm, args: &[Value]) -> Value {
     need_args(vm, args.len(), 0, 1, "input");
     if args.len() == 1 {
         let p = arg_str(vm, args, "input", 0);
-        print!("{}", String::from_utf8_lossy(p));
-        let _ = std::io::stdout().flush();
+        crate::value::out_str(&String::from_utf8_lossy(p));
     }
     let mut line = String::new();
     match std::io::stdin().read_line(&mut line) {
