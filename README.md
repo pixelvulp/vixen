@@ -35,18 +35,22 @@ print("created " + out)
   script executable.
 - **Helpful when you slip** — errors come with a fox and a hint:
   `~^._.^~  did you mean 'name'?`
-- **Truly independent** — the whole interpreter is **one dependency-free C
-  file** (`vixen.c`). No Python, no Node, no libraries, no package manager.
-  A single `cc` command builds it anywhere.
+- **Truly independent** — the interpreter is self-contained: the Rust
+  microkernel (`rust/`) builds with just the Rust toolchain, and the C
+  reference (`vixen.c`) builds with just a C compiler. No Python, no Node,
+  no runtime libraries, no package manager.
 
 ## Quick start
 
-Build it (any C compiler, nothing else needed). The build embeds `vixen.vix`
+Build it with the Rust toolchain (`cargo`). The build embeds `vixen.vix`
 — the interpreter written in Vixen — into the binary as its boot ROM:
 
 ```sh
 make
 ```
+
+The C reference implementation is also kept: `make vixen-c` (any C compiler,
+nothing else needed).
 
 Run it:
 
@@ -56,7 +60,7 @@ Run it:
 ./vixen --native examples/hello.vix # same script on the built-in fast interpreter
 ./vixen -e 'print(1 + 2)'           # one-liners
 ./vixen                             # interactive shell 
-make test                           # run the test suite on both interpreters
+make test                           # run the test suite (Rust; VIXEN_C=1 for C)
 ```
 
 Install it on your `PATH` and every `.vix` script with a shebang becomes a
@@ -147,8 +151,9 @@ vixen --native script.vix        # the built-in fast interpreter, when you want 
 The full test suite passes on the self-hosted interpreter and on two stacked
 copies of it. Every piece of the language — syntax, semantics, modules, pipes,
 interpolation — is defined in `vixen.vix`; and since 0.4 the standard library
-is `stdlib.vix`, also in Vixen. `vixen.c` is only the microkernel that boots
-them (and the fast path behind `--native`).
+is `stdlib.vix`, also in Vixen. The microkernel that boots them (and the fast
+path behind `--native`) is implemented in Rust (`rust/`) with a C reference
+(`vixen.c`).
 
 ## Independence roadmap
 
@@ -194,7 +199,8 @@ Vixen's goal is to need no other language — not even C, forever. The path:
 ## Project layout
 
 ```
-vixen.c            the microkernel: VM + $-primitives at the syscall boundary
+rust/              the microkernel: VM + $-primitives at the syscall boundary, in Rust (primary build)
+vixen.c            the C reference implementation of the same microkernel
 vixen.vix          the Vixen interpreter, written in Vixen
 stdlib.vix         the standard library, written in Vixen (runs on the kernel)
 compile.vix        the Vixen compiler: source -> native x86-64, in pure Vixen
