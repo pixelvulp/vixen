@@ -275,7 +275,7 @@ pub fn b_byte(vm: &mut Vm, args: &[Value]) -> Value {
     if !(0..=255).contains(&c) {
         vm.err(vm.line, "byte() out of range (0..255)".to_string());
     }
-    Value::Str(Rc::new(vec![c as u8]))
+    vm.char_str(c as u8)
 }
 
 pub fn b_ord(vm: &mut Vm, args: &[Value]) -> Value {
@@ -564,7 +564,13 @@ pub fn b_slice(vm: &mut Vm, args: &[Value]) -> Value {
         end = start;
     }
     match v {
-        Value::Str(s) => Value::Str(Rc::new(s[start as usize..end as usize].to_vec())),
+        Value::Str(s) => {
+            if end - start == 1 {
+                vm.char_str(s[start as usize])
+            } else {
+                Value::Str(Rc::new(s[start as usize..end as usize].to_vec()))
+            }
+        }
         Value::List(l) => {
             let out = Value::list();
             if let Value::List(ol) = &out {

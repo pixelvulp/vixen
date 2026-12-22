@@ -156,6 +156,20 @@ pub fn map_find(m: &Rc<RefCell<Map>>, key: &Value, depth: usize) -> Option<Value
     None
 }
 
+/// Like map_find but for string keys given as &str, avoiding allocation
+/// of a temporary Value::Str key.
+pub fn map_find_str(m: &Rc<RefCell<Map>>, key: &str) -> Option<Value> {
+    let kb = key.as_bytes();
+    for e in &m.borrow().entries {
+        if let Value::Str(k) = &e.k {
+            if k.as_slice() == kb {
+                return Some(e.v.clone());
+            }
+        }
+    }
+    None
+}
+
 pub fn map_find_entry(m: &Rc<RefCell<Map>>, key: &Value, depth: usize) -> Option<usize> {
     if depth > 100 {
         return None;
@@ -174,6 +188,23 @@ pub fn map_put(m: &Rc<RefCell<Map>>, k: Value, v: Value) {
         return;
     }
     m.borrow_mut().entries.push(Entry { k, v });
+}
+
+/// Like map_put but for string keys given as &str.
+pub fn map_put_str(m: &Rc<RefCell<Map>>, key: &str, v: Value) {
+    let kb = key.as_bytes();
+    for e in m.borrow_mut().entries.iter_mut() {
+        if let Value::Str(k) = &e.k {
+            if k.as_slice() == kb {
+                e.v = v;
+                return;
+            }
+        }
+    }
+    m.borrow_mut().entries.push(Entry {
+        k: Value::str(kb),
+        v,
+    });
 }
 
 pub fn map_delete(m: &Rc<RefCell<Map>>, key: &Value) -> bool {
