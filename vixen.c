@@ -44,7 +44,7 @@ struct Value {
     union { int b; long long i; double d; Obj *o; } as;
 };
 
-struct Obj { VType t; };
+struct Obj { VType t; int rc; };
 
 typedef struct { Obj base; long len; char *chars; } Str;
 typedef struct { Obj base; long count, cap; Value *items; } List;
@@ -167,11 +167,13 @@ static double as_double(Value v) {
 }
 
 static Str *str_new(VM *vm, const char *s, long n) {
+    (void)vm;
     if (n < 0) n = 0;
-    Str *str = arena_alloc(vm->arena, sizeof(Str));
+    Str *str = xmalloc(sizeof(Str));
     str->base.t = V_STR;
+    str->base.rc = 1;
     str->len = n;
-    str->chars = arena_alloc(vm->arena, (size_t)n + 1);
+    str->chars = xmalloc((size_t)n + 1);
     if (n > 0 && s) memcpy(str->chars, s, (size_t)n);
     str->chars[n] = 0;
     return str;
@@ -186,17 +188,91 @@ static Map *as_map(Value v) { return (Map*)v.as.o; }
 static Fn *as_fn(Value v) { return (Fn*)v.as.o; }
 static Bound *as_bound(Value v) { return (Bound*)v.as.o; }
 
+/* ---- reference counting -----------------------------------------------------
+ * Runtime objects (Str, List, Map, Fn, Bound, Env) are malloc'd and
+ * refcounted; only the AST, tokens and import paths stay in the arena, since
+ * they live for the whole run. The discipline: a freshly built object carries
+ * one reference, owned by whoever receives it. Storing a value into a slot
+ * (env var, list item, map entry) transfers that reference; storing a value
+ * aliased from another owner needs vkeep first. Transient copies (arguments,
+ * reads through slots) borrow and never drop. eval_node returns an owning
+ * reference: callers store it or vdrop it. rc == -1 marks immortal objects —
+ * parse-time string literals — whose keep/drop are no-ops.
+ * Error paths (vix_err longjmps) may leak their in-flight temporaries; they
+ * are rare and bounded by the number of raised errors, unlike the old leak,
+ * which grew on every loop iteration of every program. */
+static void env_release(Env *e);
+
+static Value vkeep(Value v) {
+    if (v.t >= V_STR && v.as.o && ((Obj*)v.as.o)->rc >= 0)
+        ((Obj*)v.as.o)->rc++;
+    return v;
+}
+
+static void vdrop(Value v) {
+    if (v.t < V_STR || !v.as.o) return;
+    Obj *o = (Obj*)v.as.o;
+    if (o->rc < 0) return;
+    if (--o->rc > 0) return;
+    switch (v.t) {
+        case V_STR: {
+            Str *s = (Str*)o;
+            free(s->chars);
+            free(s);
+            break;
+        }
+        case V_LIST: {
+            List *l = (List*)o;
+            for (long i = 0; i < l->count; i++) vdrop(l->items[i]);
+            free(l->items);
+            free(l);
+            break;
+        }
+        case V_MAP: {
+            Map *m = (Map*)o;
+            for (long i = 0; i < m->count; i++) {
+                vdrop(m->entries[i].k);
+                vdrop(m->entries[i].v);
+            }
+            free(m->entries);
+            free(m);
+            break;
+        }
+        case V_FN: {
+            Fn *f = (Fn*)o;
+            env_release(f->env);
+            free(f);
+            break;
+        }
+        case V_BOUND: {
+            Bound *b = (Bound*)o;
+            vdrop(b->closure);
+            vdrop(b->self);
+            free(b);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
 static List *list_new(VM *vm) {
-    List *l = arena_alloc(vm->arena, sizeof(List));
+    (void)vm;
+    List *l = xmalloc(sizeof(List));
     l->base.t = V_LIST;
+    l->base.rc = 1;
+    l->count = 0;
+    l->cap = 0;
+    l->items = NULL;
     return l;
 }
 
 static void list_push(VM *vm, List *l, Value v) {
+    (void)vm;
     if (l->count >= l->cap) {
         long ncap = l->cap ? l->cap * 2 : 8;
-        Value *ni = arena_alloc(vm->arena, (size_t)ncap * sizeof(Value));
-        if (l->count) memcpy(ni, l->items, (size_t)l->count * sizeof(Value));
+        Value *ni = realloc(l->items, (size_t)ncap * sizeof(Value));
+        if (!ni) die("out of memory");
         l->items = ni;
         l->cap = ncap;
     }
@@ -207,18 +283,26 @@ static Value *map_find(Map *m, Value key, int depth);
 static int value_eq(Value a, Value b, int depth);
 
 static void map_grow(VM *vm, Map *m) {
+    (void)vm;
     if (m->count >= m->cap) {
         long ncap = m->cap ? m->cap * 2 : 8;
-        Entry *ne = arena_alloc(vm->arena, (size_t)ncap * sizeof(Entry));
-        if (m->count) memcpy(ne, m->entries, (size_t)m->count * sizeof(Entry));
+        Entry *ne = realloc(m->entries, (size_t)ncap * sizeof(Entry));
+        if (!ne) die("out of memory");
         m->entries = ne;
         m->cap = ncap;
     }
 }
 
+/* Takes ownership of both k and v: a stored pair is owned by the map, a
+ * replaced value is dropped, an unstored key is dropped. */
 static void map_put(VM *vm, Map *m, Value k, Value v) {
     Value *slot = map_find(m, k, 0);
-    if (slot) { *slot = v; return; }
+    if (slot) {
+        vdrop(*slot);
+        *slot = v;
+        vdrop(k);
+        return;
+    }
     map_grow(vm, m);
     m->entries[m->count].k = k;
     m->entries[m->count].v = v;
@@ -226,8 +310,13 @@ static void map_put(VM *vm, Map *m, Value k, Value v) {
 }
 
 static Map *map_new(VM *vm) {
-    Map *m = arena_alloc(vm->arena, sizeof(Map));
+    (void)vm;
+    Map *m = xmalloc(sizeof(Map));
     m->base.t = V_MAP;
+    m->base.rc = 1;
+    m->count = 0;
+    m->cap = 0;
+    m->entries = NULL;
     return m;
 }
 
@@ -240,10 +329,34 @@ static Value *map_find(Map *m, Value key, int depth) {
 }
 
 static Env *env_new(VM *vm, Env *parent) {
-    Env *e = arena_alloc(vm->arena, sizeof(Env));
+    (void)vm;
+    Env *e = xmalloc(sizeof(Env));
     e->base.t = V_MAP;
+    e->base.rc = 1;
     e->parent = parent;
+    if (parent) parent->base.rc++;
+    e->vars.count = 0;
+    e->vars.cap = 0;
+    e->vars.entries = NULL;
+    e->vars.base.t = V_MAP;
+    e->vars.base.rc = 0;
     return e;
+}
+
+/* Releases one reference on an environment: scope exit, or the last closure
+ * letting go. A child env owns a reference on its parent, so a captured
+ * chain stays alive as long as any closure does. */
+static void env_release(Env *e) {
+    if (!e) return;
+    if (--e->base.rc > 0) return;
+    Map *m = &e->vars;
+    for (long i = 0; i < m->count; i++) {
+        vdrop(m->entries[i].k);
+        vdrop(m->entries[i].v);
+    }
+    free(m->entries);
+    env_release(e->parent);
+    free(e);
 }
 
 static Value *env_find(Env *e, const char *name) {
@@ -261,6 +374,7 @@ static void env_define(VM *vm, Env *e, const char *name, Value v) {
     Map *m = &e->vars;
     for (long i = 0; i < m->count; i++) {
         if (m->entries[i].k.t == V_STR && strcmp(as_str(m->entries[i].k)->chars, name) == 0) {
+            vdrop(m->entries[i].v);
             m->entries[i].v = v;
             return;
         }
@@ -449,7 +563,26 @@ VM *vm_new(void) {
     vm->arena->head = NULL;
     vm->globals = env_new(vm, NULL);
     vm->imports = map_new(vm);
+    vm->ret = v_nil();
     return vm;
+}
+
+/* Frees everything the VM still owns: the global environment, the import
+ * cache and the arena (AST, tokens, import paths). Process exit does this
+ * implicitly; vm_free exists so hosts and leak checkers can account for it. */
+void vm_free(VM *vm) {
+    if (!vm) return;
+    env_release(vm->globals);
+    vdrop(v_obj(V_MAP, vm->imports));
+    ArenaBlock *b = vm->arena->head;
+    while (b) {
+        ArenaBlock *next = b->next;
+        free(b->mem);
+        free(b);
+        b = next;
+    }
+    free(vm->arena);
+    free(vm);
 }
 
 typedef enum {
@@ -695,6 +828,7 @@ static Str *unescape_string(VM *vm, const char *raw, long len) {
     }
     Str *out = str_new(vm, sb.b, (long)sb.n);
     sb_free(&sb);
+    out->base.rc = -1;
     return out;
 }
 
@@ -1447,12 +1581,13 @@ static Value binop(VM *vm, int op, Value a, Value b, int line) {
         if (a.t == V_STR && b.t == V_STR) {
             Str *x = as_str(a), *y = as_str(b);
             long n = x->len + y->len;
-            char *buf = arena_alloc(vm->arena, (size_t)n + 1);
+            char *buf = xmalloc((size_t)n + 1);
             memcpy(buf, x->chars, (size_t)x->len);
             memcpy(buf + x->len, y->chars, (size_t)y->len);
             buf[n] = 0;
-            Str *out = arena_alloc(vm->arena, sizeof(Str));
+            Str *out = xmalloc(sizeof(Str));
             out->base.t = V_STR;
+            out->base.rc = 1;
             out->len = n;
             out->chars = buf;
             return v_obj(V_STR, out);
@@ -1460,8 +1595,8 @@ static Value binop(VM *vm, int op, Value a, Value b, int line) {
         if (a.t == V_LIST && b.t == V_LIST) {
             List *x = as_list(a), *y = as_list(b);
             List *l = list_new(vm);
-            for (long i = 0; i < x->count; i++) list_push(vm, l, x->items[i]);
-            for (long i = 0; i < y->count; i++) list_push(vm, l, y->items[i]);
+            for (long i = 0; i < x->count; i++) list_push(vm, l, vkeep(x->items[i]));
+            for (long i = 0; i < y->count; i++) list_push(vm, l, vkeep(y->items[i]));
             return v_obj(V_LIST, l);
         }
         if ((a.t == V_STR && is_num(b)) || (is_num(a) && b.t == V_STR))
@@ -1568,7 +1703,7 @@ static Value eval_node(VM *vm, Node *n, Env *env) {
                 hint_name(vm, n->name, env);
                 vix_err(vm, n->line, "undefined variable '%s' (declare it with: let %s = ...)", n->name, n->name);
             }
-            return *slot;
+            return vkeep(*slot);
         }
         case N_LIST: {
             List *l = list_new(vm);
@@ -1585,13 +1720,15 @@ static Value eval_node(VM *vm, Node *n, Env *env) {
             return v_obj(V_MAP, m);
         }
         case N_FN: {
-            Fn *f = arena_alloc(vm->arena, sizeof(Fn));
+            Fn *f = xmalloc(sizeof(Fn));
             f->base.t = V_FN;
+            f->base.rc = 1;
             f->name = NULL;
             f->params = n->params;
             f->nparams = n->nparams;
             f->body = K(n, 0);
             f->env = env;
+            env->base.rc++;
             return v_obj(V_FN, f);
         }
         case N_RANGE: {
@@ -1613,22 +1750,41 @@ static Value eval_node(VM *vm, Node *n, Env *env) {
         }
         case N_UNOP: {
             Value v = eval_node(vm, K(n, 0), env);
-            if (n->op == T_NOT) return v_bool(!truthy(v));
+            if (n->op == T_NOT) {
+                int t = truthy(v);
+                vdrop(v);
+                return v_bool(!t);
+            }
             if (v.t == V_INT) {
                 if (v.as.i == LLONG_MIN) vix_err(vm, n->line, "integer overflow");
-                return v_int(-v.as.i);
+                long long i = -v.as.i;
+                vdrop(v);
+                return v_int(i);
             }
-            if (v.t == V_FLOAT) return v_float(-v.as.d);
+            if (v.t == V_FLOAT) {
+                double d = -v.as.d;
+                vdrop(v);
+                return v_float(d);
+            }
             vix_err(vm, n->line, "cannot negate %s", vtype_name(v.t));
         }
         case N_BINOP: {
             int op = n->op;
             Value a = eval_node(vm, K(n, 0), env);
-            if (op == T_AND && !truthy(a)) return v_bool(0);
-            if (op == T_OR && truthy(a)) return v_bool(1);
+            if (op == T_AND && !truthy(a)) {
+                vdrop(a);
+                return v_bool(0);
+            }
+            if (op == T_OR && truthy(a)) {
+                vdrop(a);
+                return v_bool(1);
+            }
             if (op == T_PIPE) return eval_pipe(vm, a, K(n, 1), env);
             Value b = eval_node(vm, K(n, 1), env);
-            return binop(vm, op, a, b, n->line);
+            Value r = binop(vm, op, a, b, n->line);
+            vdrop(a);
+            vdrop(b);
+            return r;
         }
         case N_INDEX: {
             Value obj = eval_node(vm, K(n, 0), env);
@@ -1643,7 +1799,10 @@ static Value eval_node(VM *vm, Node *n, Env *env) {
                     else set_hint(vm, "valid indexes are 0..%ld and -1..-%ld", l->count - 1, l->count);
                     vix_err(vm, n->line, "list index %lld out of range (length %ld)", idx.as.i, l->count);
                 }
-                return l->items[i];
+                Value r = vkeep(l->items[i]);
+                vdrop(idx);
+                vdrop(obj);
+                return r;
             }
             if (obj.t == V_STR) {
                 if (idx.t != V_INT) vix_err(vm, n->line, "string index must be an int, got %s", vtype_name(idx.t));
@@ -1654,7 +1813,10 @@ static Value eval_node(VM *vm, Node *n, Env *env) {
                     if (i == s->len) set_hint(vm, "strings start at 0 — the last character is s[-1]");
                     vix_err(vm, n->line, "string index %lld out of range (length %ld)", idx.as.i, s->len);
                 }
-                return vstrn(vm, s->chars + i, 1);
+                Value r = vstrn(vm, s->chars + i, 1);
+                vdrop(idx);
+                vdrop(obj);
+                return r;
             }
             if (obj.t == V_MAP) {
                 Value *slot = map_find(as_map(obj), idx, 0);
@@ -1663,7 +1825,10 @@ static Value eval_node(VM *vm, Node *n, Env *env) {
                     value_repr(vm, idx, &kb, 1, 0);
                     vix_err(vm, n->line, "map has no key %s", kb.b ? kb.b : "?");
                 }
-                return *slot;
+                Value r = vkeep(*slot);
+                vdrop(idx);
+                vdrop(obj);
+                return r;
             }
             vix_err(vm, n->line, "cannot index %s", vtype_name(obj.t));
         }
@@ -1672,20 +1837,30 @@ static Value eval_node(VM *vm, Node *n, Env *env) {
             if (obj.t == V_MAP) {
                 Value key = vstr(vm, n->name);
                 Value *slot = map_find(as_map(obj), key, 0);
-                if (slot) return *slot;
+                if (slot) {
+                    Value r = vkeep(*slot);
+                    vdrop(key);
+                    vdrop(obj);
+                    return r;
+                }
+                vdrop(key);
             }
             if (obj.t == V_STR || obj.t == V_LIST || obj.t == V_MAP) {
                 Value *b = env_find(vm->globals, n->name);
                 if (b && (b->t == V_BOUND || b->t == V_FN)) {
-                    Bound *nb = arena_alloc(vm->arena, sizeof(Bound));
+                    Bound *nb = xmalloc(sizeof(Bound));
+                    nb->base.t = V_BOUND;
+                    nb->base.rc = 1;
                     if (b->t == V_BOUND) {
-                        *nb = *as_bound(*b);
+                        Bound *ob = as_bound(*b);
+                        nb->fn = ob->fn;
+                        nb->closure = vkeep(ob->closure);
+                        nb->name = ob->name;
+                        nb->method = ob->method;
                     } else {
-                        nb->base.t = V_BOUND;
                         nb->fn = NULL;
-                        nb->closure = *b;
+                        nb->closure = vkeep(*b);
                         nb->name = n->name;
-                        nb->self = v_nil();
                         nb->method = 0;
                     }
                     nb->self = obj;
@@ -1705,24 +1880,30 @@ static Value eval_node(VM *vm, Node *n, Env *env) {
             Value callee = eval_node(vm, K(n, 0), env);
             int argc = n->nkids - 1;
             Value *args = NULL;
-            if (argc > 0) args = arena_alloc(vm->arena, (size_t)argc * sizeof(Value));
+            if (argc > 0) args = xmalloc((size_t)argc * sizeof(Value));
             for (int i = 0; i < argc; i++) args[i] = eval_node(vm, K(n, i + 1), env);
             vm->line = n->line;
-            return call_value(vm, callee, args, argc);
+            Value r = call_value(vm, callee, args, argc);
+            free(args);
+            return r;
         }
         case N_ASSIGN: {
             Node *target = K(n, 0);
             Value rhs = eval_node(vm, K(n, 1), env);
             if (target->kind == N_IDENT) {
-                if (n->op != T_ASSIGN) {
-                    Value *slot = env_find(env, target->name);
-                    if (!slot) vix_err(vm, n->line, "undefined variable '%s'", target->name);
-                    rhs = assign_combine(vm, n->op, *slot, rhs, n->line);
-                }
                 Value *slot = env_find(env, target->name);
-                if (!slot) vix_err(vm, n->line, "undefined variable '%s' (declare it with: let %s = ...)", target->name, target->name);
+                if (!slot) {
+                    vdrop(rhs);
+                    vix_err(vm, n->line, "undefined variable '%s' (declare it with: let %s = ...)", target->name, target->name);
+                }
+                if (n->op != T_ASSIGN) {
+                    Value combined = assign_combine(vm, n->op, *slot, rhs, n->line);
+                    vdrop(rhs);
+                    rhs = combined;
+                }
+                vdrop(*slot);
                 *slot = rhs;
-                return rhs;
+                return vkeep(rhs);
             }
             if (target->kind == N_INDEX) {
                 Value obj = eval_node(vm, K(target, 0), env);
@@ -1736,20 +1917,31 @@ static Value eval_node(VM *vm, Node *n, Env *env) {
                         vix_err(vm, n->line, "list index %lld out of range (length %ld)", idx.as.i, l->count);
                     if (n->op != T_ASSIGN) {
                         if (i == l->count) vix_err(vm, n->line, "list index %lld out of range (length %ld)", idx.as.i, l->count);
-                        rhs = assign_combine(vm, n->op, l->items[i], rhs, n->line);
+                        Value combined = assign_combine(vm, n->op, l->items[i], rhs, n->line);
+                        vdrop(rhs);
+                        rhs = combined;
                     }
-                    if (i == l->count) list_push(vm, l, rhs);
-                    else l->items[i] = rhs;
-                    return rhs;
+                    if (i == l->count) {
+                        list_push(vm, l, rhs);
+                    } else {
+                        vdrop(l->items[i]);
+                        l->items[i] = rhs;
+                    }
+                    vdrop(idx);
+                    vdrop(obj);
+                    return vkeep(rhs);
                 }
                 if (obj.t == V_MAP) {
                     if (n->op != T_ASSIGN) {
                         Value *slot = map_find(as_map(obj), idx, 0);
                         Value old = slot ? *slot : v_nil();
-                        rhs = assign_combine(vm, n->op, old, rhs, n->line);
+                        Value combined = assign_combine(vm, n->op, old, rhs, n->line);
+                        vdrop(rhs);
+                        rhs = combined;
                     }
                     map_put(vm, as_map(obj), idx, rhs);
-                    return rhs;
+                    vdrop(obj);
+                    return vkeep(rhs);
                 }
                 if (obj.t == V_STR) vix_err(vm, n->line, "strings are immutable; build a new one with + or slice()");
                 vix_err(vm, n->line, "cannot assign into %s", vtype_name(obj.t));
@@ -1761,11 +1953,15 @@ static Value eval_node(VM *vm, Node *n, Env *env) {
                 if (n->op != T_ASSIGN) {
                     Value *slot = map_find(as_map(obj), key, 0);
                     Value old = slot ? *slot : v_nil();
-                    rhs = assign_combine(vm, n->op, old, rhs, n->line);
+                    Value combined = assign_combine(vm, n->op, old, rhs, n->line);
+                    vdrop(rhs);
+                    rhs = combined;
                 }
                 map_put(vm, as_map(obj), key, rhs);
-                return rhs;
+                vdrop(obj);
+                return vkeep(rhs);
             }
+            vdrop(rhs);
             vix_err(vm, n->line, "invalid assignment target");
         }
         case N_EXPRSTMT:
@@ -1775,21 +1971,41 @@ static Value eval_node(VM *vm, Node *n, Env *env) {
     return v_nil();
 }
 
+/* Consumes the callee and every value in args (the array memory stays with
+ * the caller). Builtins borrow their arguments for the call and must vkeep
+ * anything they store or return. */
 static Value call_value(VM *vm, Value callee, Value *args, int argc) {
     if (callee.t == V_BOUND) {
         Bound *b = as_bound(callee);
         if (b->method) {
-            Value *args2 = arena_alloc(vm->arena, (size_t)(argc + 1) * sizeof(Value));
-            args2[0] = b->self;
+            Value *args2 = xmalloc((size_t)(argc + 1) * sizeof(Value));
+            args2[0] = vkeep(b->self);
             for (int i = 0; i < argc; i++) args2[i + 1] = args[i];
-            if (b->fn) return b->fn(vm, args2, argc + 1);
-            return call_value(vm, b->closure, args2, argc + 1);
+            Value r;
+            if (b->fn) {
+                r = b->fn(vm, args2, argc + 1);
+                for (int i = 0; i < argc + 1; i++) vdrop(args2[i]);
+            } else {
+                r = call_value(vm, vkeep(b->closure), args2, argc + 1);
+            }
+            free(args2);
+            vdrop(callee);
+            return r;
         }
-        return b->fn(vm, args, argc);
+        Value r;
+        if (b->fn) {
+            r = b->fn(vm, args, argc);
+            for (int i = 0; i < argc; i++) vdrop(args[i]);
+        } else {
+            r = call_value(vm, vkeep(b->closure), args, argc);
+        }
+        vdrop(callee);
+        return r;
     }
     if (callee.t == V_FN) {
         Fn *f = as_fn(callee);
         if (argc != f->nparams) {
+            for (int i = 0; i < argc; i++) vdrop(args[i]);
             if (f->name)
                 vix_err(vm, vm->line, "%s() expects %d argument%s, got %d",
                         f->name, f->nparams, f->nparams == 1 ? "" : "s", argc);
@@ -1799,10 +2015,16 @@ static Value call_value(VM *vm, Value callee, Value *args, int argc) {
         }
         Env *e = env_new(vm, f->env);
         for (int i = 0; i < argc; i++) env_define(vm, e, f->params[i], args[i]);
-        if (vm->depth >= MAX_DEPTH) vix_err(vm, vm->line, "too much recursion");
+        if (vm->depth >= MAX_DEPTH) {
+            env_release(e);
+            vdrop(callee);
+            vix_err(vm, vm->line, "too much recursion");
+        }
         vm->depth++;
         ES st = exec_node(vm, f->body, e);
         vm->depth--;
+        env_release(e);
+        vdrop(callee);
         if (st == ES_RETURN) {
             Value r = vm->ret;
             vm->ret = v_nil();
@@ -1810,9 +2032,11 @@ static Value call_value(VM *vm, Value callee, Value *args, int argc) {
         }
         return v_nil();
     }
+    for (int i = 0; i < argc; i++) vdrop(args[i]);
     if (callee.t == V_NIL) set_hint(vm, "nil can't be called — maybe the function forgot its return");
     else if (callee.t == V_STR) set_hint(vm, "strings can't be called — for shell commands use run(\"...\")");
     else if (callee.t == V_INT || callee.t == V_FLOAT) set_hint(vm, "numbers can't be called — did you mean to compare with == ?");
+    vdrop(callee);
     vix_err(vm, vm->line, "%s is not callable", vtype_name(callee.t));
     return v_nil();
 }
@@ -1821,7 +2045,7 @@ static Value pipe_input(VM *vm, Value a) {
     if (a.t == V_STR) return a;
     if (a.t == V_MAP) {
         Value *out = map_find(as_map(a), vstr(vm, "out"), 0);
-        if (out && out->t == V_STR) return *out;
+        if (out && out->t == V_STR) return vkeep(*out);
     }
     vix_err(vm, vm->line, "pipes carry text — pipe r.out from a run() result, not a %s", vtype_name(a.t));
     return v_nil();
@@ -1830,7 +2054,11 @@ static Value pipe_input(VM *vm, Value a) {
 static Value eval_pipe(VM *vm, Value a, Node *right, Env *env) {
     if (a.t == V_MAP) {
         Value *out = map_find(as_map(a), vstr(vm, "out"), 0);
-        if (out) a = *out;
+        if (out) {
+            Value t = vkeep(*out);
+            vdrop(a);
+            a = t;
+        }
     }
     if (right->kind == N_CALL && K(right, 0)->kind == N_IDENT) {
         const char *nm = K(right, 0)->name;
@@ -1839,27 +2067,35 @@ static Value eval_pipe(VM *vm, Value a, Node *right, Env *env) {
             Bound *b = as_bound(*cand);
             if (b->fn == b_run || b->fn == b_exec) {
                 int argc = right->nkids - 1;
-                Value *args = arena_alloc(vm->arena, (size_t)(argc + 1) * sizeof(Value));
+                Value *args = xmalloc((size_t)(argc + 1) * sizeof(Value));
                 for (int i = 0; i < argc; i++) args[i] = eval_node(vm, K(right, i + 1), env);
                 args[argc] = pipe_input(vm, a);
                 vm->line = right->line;
-                return b->fn(vm, args, argc + 1);
+                Value r = b->fn(vm, args, argc + 1);
+                for (int i = 0; i < argc + 1; i++) vdrop(args[i]);
+                free(args);
+                return r;
             }
         }
         if (cand) {
             int argc = right->nkids - 1;
-            Value *args = arena_alloc(vm->arena, (size_t)(argc + 1) * sizeof(Value));
+            Value *args = xmalloc((size_t)(argc + 1) * sizeof(Value));
             args[0] = a;
             for (int i = 0; i < argc; i++) args[i + 1] = eval_node(vm, K(right, i + 1), env);
             vm->line = right->line;
-            return call_value(vm, *cand, args, argc + 1);
+            Value r = call_value(vm, vkeep(*cand), args, argc + 1);
+            free(args);
+            return r;
         }
         hint_name(vm, nm, env);
         vix_err(vm, right->line, "undefined variable '%s'", nm);
     }
     Value f = eval_node(vm, right, env);
-    if (f.t != V_FN && f.t != V_BOUND)
+    if (f.t != V_FN && f.t != V_BOUND) {
+        vdrop(f);
+        vdrop(a);
         vix_err(vm, right->line, "the right side of '|' must be a function or command call, got %s", vtype_name(f.t));
+    }
     return call_value(vm, f, &a, 1);
 }
 
@@ -2021,11 +2257,13 @@ static ES exec_node(VM *vm, Node *n, Env *env) {
             return ES_OK;
         case N_BLOCK: {
             Env *benv = env_new(vm, env);
+            ES st = ES_OK;
             for (int i = 0; i < n->nkids; i++) {
-                ES st = exec_node(vm, K(n, i), benv);
-                if (st != ES_OK) return st;
+                st = exec_node(vm, K(n, i), benv);
+                if (st != ES_OK) break;
             }
-            return ES_OK;
+            env_release(benv);
+            return st;
         }
         case N_LET: {
             Value v = v_nil();
@@ -2034,26 +2272,32 @@ static ES exec_node(VM *vm, Node *n, Env *env) {
             return ES_OK;
         }
         case N_FNDECL: {
-            Fn *f = arena_alloc(vm->arena, sizeof(Fn));
+            Fn *f = xmalloc(sizeof(Fn));
             f->base.t = V_FN;
+            f->base.rc = 1;
             f->name = n->name;
             f->params = n->params;
             f->nparams = n->nparams;
             f->body = K(n, 0);
             f->env = env;
+            env->base.rc++;
             env_define(vm, env, n->name, v_obj(V_FN, f));
             return ES_OK;
         }
         case N_IF: {
             Value c = eval_node(vm, K(n, 0), env);
-            if (truthy(c)) return exec_node(vm, K(n, 1), env);
+            int t = truthy(c);
+            vdrop(c);
+            if (t) return exec_node(vm, K(n, 1), env);
             if (n->nkids > 2) return exec_node(vm, K(n, 2), env);
             return ES_OK;
         }
         case N_WHILE: {
             for (;;) {
                 Value c = eval_node(vm, K(n, 0), env);
-                if (!truthy(c)) break;
+                int t = truthy(c);
+                vdrop(c);
+                if (!t) break;
                 ES st = exec_node(vm, K(n, 1), env);
                 if (st == ES_RETURN) return ES_RETURN;
                 if (st == ES_BREAK) break;
@@ -2072,15 +2316,19 @@ static ES exec_node(VM *vm, Node *n, Env *env) {
                     Value s = eval_node(vm, K(iter, 2), env);
                     if (s.t != V_INT) vix_err(vm, n->line, "range step must be an int");
                     step = s.as.i;
+                    vdrop(s);
                 }
                 if (step == 0) vix_err(vm, n->line, "range step cannot be 0");
                 for (long long i = a.as.i; step > 0 ? i < b.as.i : i > b.as.i; i += step) {
                     Env *fe = env_new(vm, env);
                     env_define(vm, fe, n->name, v_int(i));
                     ES st = exec_node(vm, body, fe);
+                    env_release(fe);
                     if (st == ES_RETURN) return ES_RETURN;
                     if (st == ES_BREAK) break;
                 }
+                vdrop(a);
+                vdrop(b);
                 return ES_OK;
             }
             Value coll = eval_node(vm, iter, env);
@@ -2089,12 +2337,14 @@ static ES exec_node(VM *vm, Node *n, Env *env) {
                 long count = l->count;
                 for (long i = 0; i < count; i++) {
                     Env *fe = env_new(vm, env);
-                    env_define(vm, fe, n->name, l->items[i]);
+                    env_define(vm, fe, n->name, vkeep(l->items[i]));
                     if (n->name2) env_define(vm, fe, n->name2, v_int(i));
                     ES st = exec_node(vm, body, fe);
+                    env_release(fe);
                     if (st == ES_RETURN) return ES_RETURN;
                     if (st == ES_BREAK) break;
                 }
+                vdrop(coll);
                 return ES_OK;
             }
             if (coll.t == V_STR) {
@@ -2104,9 +2354,11 @@ static ES exec_node(VM *vm, Node *n, Env *env) {
                     env_define(vm, fe, n->name, vstrn(vm, s->chars + i, 1));
                     if (n->name2) env_define(vm, fe, n->name2, v_int(i));
                     ES st = exec_node(vm, body, fe);
+                    env_release(fe);
                     if (st == ES_RETURN) return ES_RETURN;
                     if (st == ES_BREAK) break;
                 }
+                vdrop(coll);
                 return ES_OK;
             }
             if (coll.t == V_MAP) {
@@ -2114,17 +2366,20 @@ static ES exec_node(VM *vm, Node *n, Env *env) {
                 long count = m->count;
                 for (long i = 0; i < count; i++) {
                     Env *fe = env_new(vm, env);
-                    env_define(vm, fe, n->name, m->entries[i].k);
-                    if (n->name2) env_define(vm, fe, n->name2, m->entries[i].v);
+                    env_define(vm, fe, n->name, vkeep(m->entries[i].k));
+                    if (n->name2) env_define(vm, fe, n->name2, vkeep(m->entries[i].v));
                     ES st = exec_node(vm, body, fe);
+                    env_release(fe);
                     if (st == ES_RETURN) return ES_RETURN;
                     if (st == ES_BREAK) break;
                 }
+                vdrop(coll);
                 return ES_OK;
             }
             vix_err(vm, n->line, "cannot iterate over %s", vtype_name(coll.t));
         }
         case N_RETURN:
+            vdrop(vm->ret);
             vm->ret = n->nkids > 0 ? eval_node(vm, K(n, 0), env) : v_nil();
             return ES_RETURN;
         case N_BREAK:
@@ -2138,10 +2393,11 @@ static ES exec_node(VM *vm, Node *n, Env *env) {
                 vix_err(vm, n->line, "import expects a string path, got %s", vtype_name(pv.t));
             }
             char *resolved = import_resolve(vm, as_str(pv)->chars);
+            vdrop(pv);
             Value *cached = map_find(vm->imports, vstr(vm, resolved), 0);
             Value exports;
             if (cached) {
-                exports = *cached;
+                exports = vkeep(*cached);
             } else {
                 for (int i = 0; i < vm->idepth; i++) {
                     if (strcmp(vm->istack[i], resolved) == 0)
@@ -2162,8 +2418,12 @@ static ES exec_node(VM *vm, Node *n, Env *env) {
                 vm->file = savefile;
                 vm->line = saveline;
                 vm->idepth--;
-                exports = v_obj(V_MAP, &menv->vars);
-                map_put(vm, vm->imports, vstr(vm, resolved), exports);
+                Map *xm = map_new(vm);
+                for (long i = 0; i < menv->vars.count; i++)
+                    map_put(vm, xm, vkeep(menv->vars.entries[i].k), vkeep(menv->vars.entries[i].v));
+                env_release(menv);
+                exports = v_obj(V_MAP, xm);
+                map_put(vm, vm->imports, vstr(vm, resolved), vkeep(exports));
             }
             const char *name = n->name ? n->name : import_stem(resolved);
             env_define(vm, env, name, exports);
@@ -2171,7 +2431,7 @@ static ES exec_node(VM *vm, Node *n, Env *env) {
         }
         case N_EXPRSTMT:
         case N_ASSIGN:
-            eval_node(vm, n, env);
+            vdrop(eval_node(vm, n, env));
             return ES_OK;
     }
     vix_err(vm, n->line, "internal: unknown statement kind %d", n->kind);
@@ -2421,7 +2681,7 @@ static Value b_min(VM *vm, Value *args, int argc) {
     Value best = items[0];
     for (int i = 1; i < count; i++)
         if (sort_cmp(&items[i], &best) < 0) best = items[i];
-    return best;
+    return vkeep(best);
 }
 
 static Value b_max(VM *vm, Value *args, int argc) {
@@ -2438,7 +2698,7 @@ static Value b_max(VM *vm, Value *args, int argc) {
     Value best = items[0];
     for (int i = 1; i < count; i++)
         if (sort_cmp(&items[i], &best) > 0) best = items[i];
-    return best;
+    return vkeep(best);
 }
 
 static Value b_range(VM *vm, Value *args, int argc) {
@@ -2460,8 +2720,8 @@ static Value b_range(VM *vm, Value *args, int argc) {
 static Value b_push(VM *vm, Value *args, int argc) {
     need_args(vm, argc, 2, -1, "push");
     List *l = arg_list(vm, args, "push", 0);
-    for (int i = 1; i < argc; i++) list_push(vm, l, args[i]);
-    return args[0];
+    for (int i = 1; i < argc; i++) list_push(vm, l, vkeep(args[i]));
+    return vkeep(args[0]);
 }
 
 static Value b_pop(VM *vm, Value *args, int argc) {
@@ -2488,8 +2748,8 @@ static Value b_insert(VM *vm, Value *args, int argc) {
     if (i < 0 || i > l->count) vix_err(vm, vm->line, "insert() index out of range");
     list_push(vm, l, v_nil());
     for (long j = l->count - 1; j > i; j--) l->items[j] = l->items[j - 1];
-    l->items[i] = args[2];
-    return args[0];
+    l->items[i] = vkeep(args[2]);
+    return vkeep(args[0]);
 }
 
 static Value b_trim(VM *vm, Value *args, int argc) {
@@ -2547,7 +2807,7 @@ static Value b_slice(VM *vm, Value *args, int argc) {
     }
     List *src = as_list(v);
     List *out = list_new(vm);
-    for (long long i = start; i < end; i++) list_push(vm, out, src->items[i]);
+    for (long long i = start; i < end; i++) list_push(vm, out, vkeep(src->items[i]));
     return v_obj(V_LIST, out);
 }
 
@@ -2556,12 +2816,14 @@ static Value b_del(VM *vm, Value *args, int argc) {
     Map *m = arg_map(vm, args, "del", 0);
     for (long i = 0; i < m->count; i++) {
         if (value_eq(m->entries[i].k, args[1], 0)) {
+            vdrop(m->entries[i].k);
+            vdrop(m->entries[i].v);
             for (long j = i; j < m->count - 1; j++) m->entries[j] = m->entries[j + 1];
             m->count--;
-            return args[0];
+            return vkeep(args[0]);
         }
     }
-    return args[0];
+    return vkeep(args[0]);
 }
 
 static Value b_read(VM *vm, Value *args, int argc) {
@@ -2878,7 +3140,7 @@ static Value b_env(VM *vm, Value *args, int argc) {
     Str *name = arg_str(vm, args, "env", 0);
     const char *v = getenv(name->chars);
     if (v) return vstr(vm, v);
-    if (argc == 2) return args[1];
+    if (argc == 2) return vkeep(args[1]);
     return v_nil();
 }
 
@@ -2991,13 +3253,14 @@ static Value b_apply(VM *vm, Value *args, int argc) {
     if (vm->depth >= MAX_DEPTH) vix_err(vm, vm->line, "too much recursion");
     Value *tmp = NULL;
     if (l->count) {
-        tmp = arena_alloc(vm->arena, (size_t)l->count * sizeof(Value));
-        memcpy(tmp, l->items, (size_t)l->count * sizeof(Value));
+        tmp = xmalloc((size_t)l->count * sizeof(Value));
+        for (long i = 0; i < l->count; i++) tmp[i] = vkeep(l->items[i]);
     }
     int n = (int)l->count;
     vm->depth++;
-    Value out = call_value(vm, args[0], tmp, n);
+    Value out = call_value(vm, vkeep(args[0]), tmp, n);
     vm->depth--;
+    free(tmp);
     return out;
 }
 
@@ -3006,7 +3269,7 @@ static Value b_globals(VM *vm, Value *args, int argc) {
     if (argc != 0) vix_err(vm, vm->line, "globals() expects 0 arguments, got %d", argc);
     Map *m = map_new(vm);
     for (long i = 0; i < vm->globals->vars.count; i++)
-        map_put(vm, m, vm->globals->vars.entries[i].k, vm->globals->vars.entries[i].v);
+        map_put(vm, m, vkeep(vm->globals->vars.entries[i].k), vkeep(vm->globals->vars.entries[i].v));
     return v_obj(V_MAP, m);
 }
 
@@ -3049,8 +3312,9 @@ static const struct { const char *name; Builtin fn; } BUILTINS[] = {
 
 static void register_builtins(VM *vm) {
     for (int i = 0; BUILTINS[i].name; i++) {
-        Bound *b = arena_alloc(vm->arena, sizeof(Bound));
+        Bound *b = xmalloc(sizeof(Bound));
         b->base.t = V_BOUND;
+        b->base.rc = 1;
         b->fn = BUILTINS[i].fn;
         b->closure = v_nil();
         b->self = v_nil();
@@ -3384,6 +3648,7 @@ static void repl(VM *vm) {
                 printf("= %s\n", sb.b ? sb.b : "");
                 sb_free(&sb);
             }
+            vdrop(v);
         } else {
             for (int i = 0; i < prog->nkids; i++) {
                 ES st = exec_node(vm, K(prog, i), vm->globals);
